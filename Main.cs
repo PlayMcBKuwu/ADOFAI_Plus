@@ -39,6 +39,7 @@ namespace ADOFAIPlus
             modEntry.OnToggle = OnToggle;
             modEntry.OnGUI = OnGUI;
             modEntry.OnSaveGUI = OnSaveGUI;
+            modEntry.OnUpdate = OnUpdate;
 
             _harmony = new Harmony(modEntry.Info.Id);
             SceneManager.sceneLoaded += Patches.OnSceneLoaded;
@@ -110,6 +111,11 @@ namespace ADOFAIPlus
             if (Logger != null) Logger.Log(string.Format("BetterJudgmentLite patches applied: {0} ok, {1} failed.", ok, failed));
         }
 
+        private static void OnUpdate(UnityModManager.ModEntry modEntry, float deltaTime)
+        {
+            Patches.RefreshClassicFontState();
+        }
+
         private static void OnGUI(UnityModManager.ModEntry modEntry)
         {
             // 0. 语言设置 (Language Settings)
@@ -175,7 +181,7 @@ namespace ADOFAIPlus
                 }
             }
 
-            if (Loc.CurrentLanguage == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.ChineseSimplified)
+            if (Patches.IsClassicLanguageSupported())
             {
                 GUILayout.Space(4);
                 bool oldClassic = Settings.ClassicMode;
@@ -188,6 +194,13 @@ namespace ADOFAIPlus
                     Patches.ApplyClassicFontPreference();
                 }
                 GUILayout.Label("    <color=#888888>" + Loc.Get("ui.classic_mode_desc") + "</color>");
+            }
+            else
+            {
+                bool enabled = GUI.enabled;
+                GUI.enabled = false;
+                GUILayout.Toggle(false, " " + Loc.Get("ui.classic_mode"));
+                GUI.enabled = enabled;
             }
             GUILayout.EndVertical();
 

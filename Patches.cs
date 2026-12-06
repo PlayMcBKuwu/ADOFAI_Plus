@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using DG.Tweening;
 using HarmonyLib;
 using TMPro;
@@ -15,6 +16,7 @@ namespace ADOFAIPlus
 {
     public class IndicatorData
     {
+        public HitMargin HitMargin;
         public Color OutlineColor;
         public string DisplayText;
     }
@@ -32,7 +34,7 @@ namespace ADOFAIPlus
         }
     }
 
-    public static class Patches
+    public static partial class Patches
     {
         public const string NativeHitTextToken = "<NATIVE_HIT_TEXT>";
 
@@ -44,11 +46,13 @@ namespace ADOFAIPlus
         public static void ClearColoredFloors()
         {
             ColoredFloors.Clear();
+            RestoreColoredFloorStates();
         }
 
         public static void ColorHitFloor(scrFloor floor, Color targetColor)
         {
             if (floor == null) return;
+            RememberFloorState(floor);
             ColoredFloors[floor] = targetColor;
             ApplyFloorColorInternal(floor, targetColor);
         }
@@ -326,16 +330,94 @@ namespace ADOFAIPlus
         private static readonly Dictionary<int, Font> OriginalTextMeshFonts = new Dictionary<int, Font>();
         private static readonly Dictionary<int, TMP_FontAsset> OriginalTMPFonts = new Dictionary<int, TMP_FontAsset>();
         private static readonly Dictionary<int, Material> OriginalTMPMaterials = new Dictionary<int, Material>();
+        private static readonly Dictionary<int, float> OriginalTMPCharacterSpacings = new Dictionary<int, float>();
+        private static readonly Dictionary<int, int> OriginalTextFontSizes = new Dictionary<int, int>();
+        private static readonly Dictionary<int, UITextLayoutState> OriginalUILayouts = new Dictionary<int, UITextLayoutState>();
+        private static readonly Dictionary<int, TMPLayoutState> OriginalTMPLayouts = new Dictionary<int, TMPLayoutState>();
         private static readonly Dictionary<int, Material> ClassicMaterialCache = new Dictionary<int, Material>();
         private static readonly HashSet<int> ClassicMaterialIds = new HashSet<int>();
-        private static readonly Dictionary<Assembly, bool> SafeGameAssemblies = new Dictionary<Assembly, bool>();
 
+        private static bool suspendClassicFonts;
+        private static bool classicStateKnown;
+        private static bool lastClassicActive;
+        private static bool lastClassicEditor;
+        private static SystemLanguage lastClassicGameLanguage;
+        private static SystemLanguage lastClassicModLanguage;
+        private static readonly HashSet<int> ChangedClassicObjects = new HashSet<int>();
+        private static readonly HashSet<TMP_FontAsset> ClassicFallbackHosts = new HashSet<TMP_FontAsset>();
+        private static readonly Dictionary<int, Material> OriginalUIMaterials = new Dictionary<int, Material>();
+
+        public static bool IsClassicLanguageSupported()
+        {
+            return Loc.CurrentLanguage == SystemLanguage.ChineseSimplified &&
+                (RDString.language == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.Chinese);
+        }
+
+        // O(1) each frame. Only an actual mode/language/editor transition scans UI.
+        public static void RefreshClassicFontState()
+        {
+            bool active = IsClassicFontActive();
+            bool editor = IsLevelEditor();
+            if (classicStateKnown && lastClassicActive == active && lastClassicEditor == editor &&
+                lastClassicGameLanguage == RDString.language && lastClassicModLanguage == Loc.CurrentLanguage) return;
+            ApplyClassicFontPreference();
+        }
+
+        private static void RememberClassicFontState()
+        {
+            classicStateKnown = true;
+            lastClassicActive = IsClassicFontActive();
+            lastClassicEditor = IsLevelEditor();
+            lastClassicGameLanguage = RDString.language;
+            lastClassicModLanguage = Loc.CurrentLanguage;
+        }
+
+        private static void RestoreChangedClassicObject(Component component)
+        {
+            if (component == null || !ChangedClassicObjects.Remove(component.GetInstanceID())) return;
+            RestoreWatermarkStyle(component);
+            Text ui = component as Text;
+            TMP_Text tmp = component as TMP_Text;
+            if (ui != null) ApplyPauseTextLayout(ui, false);
+            if (tmp != null) ApplyPauseTMPLayout(tmp, false);
+        }
+
+        private static void ClearClassicStyleRecords()
+        {
+            ChangedClassicObjects.Clear();
+            OriginalUIFonts.Clear();
+            OriginalUIMaterials.Clear();
+            OriginalTextMeshFonts.Clear();
+            OriginalTMPFonts.Clear();
+            OriginalTMPMaterials.Clear();
+            OriginalTMPCharacterSpacings.Clear();
+            OriginalTextFontSizes.Clear();
+            OriginalUILayouts.Clear();
+            OriginalTMPLayouts.Clear();
+            ClassicFallbackHosts.Clear();
+        }
+
+        [HarmonyPatch(typeof(RDString), "ChangeLanguage")]
+        public static class Patch_ClassicFont_LanguageChanged
+        {
+            public static void Prefix()
+            {
+                // Restore the previous language before the game applies the next.
+                suspendClassicFonts = true;
+                ApplyClassicFontPreference();
+            }
+            public static void Finalizer()
+            {
+                suspendClassicFonts = false;
+                RefreshClassicFontState();
+            }
+        }
         public static bool IsClassicFontActive()
         {
-            return Main.Enabled &&
+            return !suspendClassicFonts && Main.Enabled &&
                    Main.Settings != null &&
                    Main.Settings.ClassicMode &&
-                   (Loc.CurrentLanguage == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.ChineseSimplified);
+                   (Loc.CurrentLanguage == SystemLanguage.ChineseSimplified && (RDString.language == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.Chinese));
         }
 
 
@@ -354,33 +436,191 @@ namespace ADOFAIPlus
             return false;
         }
 
+        // Editor controls keep their native fonts. Only the game HUD and hit text
+        // inside the preview use classic fonts; level-authored lettering is exempt.
         public static bool IsEditorObject(GameObject go)
         {
+            if (go == null || IsAuthoredLevelText(go)) return true;
+            return IsLevelEditor() && !IsEditorGameplayText(go);
+        }
+
+        private static bool IsEditorGameplayText(GameObject go)
+        {
+            if (go.GetComponentInParent<scrHitTextMesh>() != null ||
+                go.GetComponentInParent<PauseMenu>() != null) return true;
+            scrUIController ui = scrUIController.instance;
+            if (ui == null) return false;
+            // These are native gameplay labels, even if an editor canvas wraps them.
+            if (IsUnderGameplayLabel(go, ui.txtLevelName) ||
+                IsUnderGameplayLabel(go, ui.txtOffset) ||
+                IsUnderGameplayLabel(go, ui.txtDebug) ||
+                IsUnderGameplayLabel(go, ui.txtCountdown) ||
+                IsUnderGameplayLabel(go, ui.txtCongrats) ||
+                IsUnderGameplayLabel(go, ui.txtAprilCongrats) ||
+                IsUnderGameplayLabel(go, ui.txtAllStrictClear) ||
+                IsUnderGameplayLabel(go, ui.txtPercent) ||
+                IsUnderGameplayLabel(go, ui.txtPressToStart) ||
+                IsUnderGameplayLabel(go, ui.txtTryCalibrating) ||
+                IsUnderGameplayLabel(go, ui.difficultyText)) return true;
+            scnEditor editor = scnEditor.instance;
+            if (editor != null && editor.levelEditorCanvas != null &&
+                go.transform.IsChildOf(editor.levelEditorCanvas.transform)) return false;
+            return ui.canvas != null && go.transform.IsChildOf(ui.canvas.transform);
+        }
+        private static bool IsUnderGameplayLabel(GameObject go, Text label)
+        {
+            return label != null && (go == label.gameObject || go.transform.IsChildOf(label.transform));
+        }
+        private static bool IsAuthoredLevelText(GameObject go)
+        {
             if (go == null) return false;
-            if (IsLevelEditor()) return true;
-            try
+            if (go.GetComponentInParent<scrDecoration>() != null ||
+                go.GetComponentInParent<scrTextDecoration>() != null) return true;
+            scrTextChanger changer = go.GetComponentInParent<scrTextChanger>();
+            if (changer != null && (changer.keepFont || changer.specialFormatting || !string.IsNullOrEmpty(changer.format))) return true;
+            if (go.GetComponentInParent<scrTextChangerMultiline>() != null) return true;
+            // Official stages also use ordinary changers/faders without keepFont.
+            // Their text is authored level content when it is outside the game HUD.
+            if (IsInPlayableLevel() && !IsEditorGameplayText(go))
             {
-                Transform curr = go.transform;
-                while (curr != null)
-                {
-                    string name = curr.name;
-                    if (name != null && (name.IndexOf("editor", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                         name.IndexOf("scnEditor", StringComparison.OrdinalIgnoreCase) >= 0))
-                    {
-                        return true;
-                    }
-                    curr = curr.parent;
-                }
+                if (changer != null || go.GetComponentInParent<scrTextFader>() != null) return true;
+                // World-space level labels can have a font in the scene prefab
+                // without any changer/decoration component.
+                Text uiText = go.GetComponent<Text>();
+                TMP_Text tmpText = go.GetComponent<TMP_Text>();
+                if (uiText != null || tmpText != null || go.GetComponent<TextMesh>() != null) return true;
             }
-            catch {}
             return false;
         }
 
-        private static void CaptureOriginalChineseConstants()
+        private static bool AllowsLatinFallback(GameObject go)
+        {
+            if (go == null) return false;
+            if (go.GetComponentInParent<CustomLevelTile>() != null) return true;
+            for (Transform node = go.transform; node != null; node = node.parent)
+            {
+                string name = node.name ?? string.Empty;
+                if (name.IndexOf("title", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    name.IndexOf("levelName", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    name.IndexOf("songName", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    name.IndexOf("portalName", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    name.IndexOf("description", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    name.IndexOf("portalAuthor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    name.IndexOf("portalArtist", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
+        }
+        [ThreadStatic] private static int authoredFontDepth;
+        private static FontData? nativeChineseFontData;
+
+        private static void RestoreAuthoredFontData(ref FontData data)
+        {
+            if (nativeChineseFontData.HasValue &&
+                (data.font == cachedClassicUIFont || data.font == origChineseFont))
+                data = nativeChineseFontData.Value;
+            if (data.font == cachedClassicUIFont && origChineseFont != null) data.font = origChineseFont;
+            if (data.fontTMP == cachedClassicFontTMP && origChineseFontTMP != null) data.fontTMP = origChineseFontTMP;
+        }
+
+        // Native initializers read both RDString.fontData and RDConstants; the
+        // getter-only exception could still inherit the globally swapped constants.
+        private sealed class NativeLevelFontScope : IDisposable
+        {
+            private readonly Font font;
+            private readonly bool captured;
+            private readonly TMP_FontAsset tmp, duplicate;
+            private readonly Material border;
+            private readonly object data;
+            private readonly IDictionary<FontName, Font> dictionary;
+            private readonly Font dictionaryDefault;
+            public NativeLevelFontScope()
+            {
+                authoredFontDepth++;
+                try
+                {
+                if (RDConstants.data == null) return;
+                CaptureOriginalChineseConstants();
+                font = RDConstants.data.chineseFont;
+                tmp = RDConstants.data.chineseFontTMPro;
+                duplicate = RDConstants.data.chineseFontTMProDuplicate;
+                border = RDConstants.data.chineseFontTMProXPerfectBorderMaterial;
+                data = RDStringFontDataField != null ? RDStringFontDataField.GetValue(null) : null;
+                captured = true;
+                if (origChineseFont != null) RDConstants.data.chineseFont = origChineseFont;
+                if (origChineseFontTMP != null) RDConstants.data.chineseFontTMPro = origChineseFontTMP;
+                if (origChineseFontTMPDuplicate != null) RDConstants.data.chineseFontTMProDuplicate = origChineseFontTMPDuplicate;
+                if (origChineseBorderMaterial != null) RDConstants.data.chineseFontTMProXPerfectBorderMaterial = origChineseBorderMaterial;
+                FontData native = RDString.GetFontDataForLanguage(RDString.language);
+                if (RDStringFontDataField != null) RDStringFontDataField.SetValue(null, native);
+                FieldInfo cache = AccessTools.Field(typeof(scrTextDecoration), "nameToFont");
+                dictionary = cache != null ? cache.GetValue(null) as IDictionary<FontName, Font> : null;
+                if (dictionary != null && dictionary.TryGetValue((FontName)0, out dictionaryDefault))
+                    dictionary[(FontName)0] = native.font;
+                }
+                catch { Dispose(); throw; }
+            }
+            public void Dispose()
+            {
+                try
+                {
+                    if (!captured || RDConstants.data == null) return;
+                    RDConstants.data.chineseFont = font;
+                    RDConstants.data.chineseFontTMPro = tmp;
+                    RDConstants.data.chineseFontTMProDuplicate = duplicate;
+                    RDConstants.data.chineseFontTMProXPerfectBorderMaterial = border;
+                    if (data != null && RDStringFontDataField != null) RDStringFontDataField.SetValue(null, data);
+                    if (dictionary != null && dictionaryDefault != null) dictionary[(FontName)0] = dictionaryDefault;
+                }
+                finally { authoredFontDepth--; }
+            }
+        }
+
+        [HarmonyPatch]
+        public static class Patch_AuthoredDecorationFont
+        {
+            public static IEnumerable<MethodBase> TargetMethods()
+            {
+                foreach (string name in new[] { "InitText", "SetFont", "MakeNewFontDictionary" })
+                {
+                    MethodInfo method = AccessTools.Method(typeof(scrTextDecoration), name);
+                    if (method != null) yield return method;
+                }
+                foreach (Type type in new[] { typeof(scrTextChanger), typeof(scrTextChangerMultiline), typeof(scrTextFader) })
+                {
+                    MethodInfo method = AccessTools.Method(type, "Start");
+                    if (method != null && method.DeclaringType == type) yield return method;
+                }
+            }
+            public static void Prefix(object __instance, out IDisposable __state)
+            {
+                __state = null;
+                Component component = __instance as Component;
+                if (!IsClassicFontActive()) return;
+                if (component != null && !IsAuthoredLevelText(component.gameObject)) return;
+                if (component != null)
+                {
+                    Text ui = component.GetComponent<Text>();
+                    TMP_Text tmp = component.GetComponent<TMP_Text>();
+                    if (ui != null) RestoreWatermarkStyle(ui);
+                    if (tmp != null) RestoreWatermarkStyle(tmp);
+                }
+                __state = new NativeLevelFontScope();
+            }
+            public static void Finalizer(IDisposable __state)
+            {
+                if (__state != null) __state.Dispose();
+            }
+        }        private static void CaptureOriginalChineseConstants()
         {
             if (origConstantsCaptured || RDConstants.data == null) return;
             origConstantsCaptured = true;
             origChineseFont = RDConstants.data.chineseFont;
+            if (RDStringFontDataField != null)
+            {
+                object raw = RDStringFontDataField.GetValue(null);
+                if (raw is FontData && ((FontData)raw).font == origChineseFont)
+                    nativeChineseFontData = (FontData)raw;
+            }
             origChineseFontTMP = RDConstants.data.chineseFontTMPro;
             origChineseFontTMPDuplicate = RDConstants.data.chineseFontTMProDuplicate;
             origChineseBorderMaterial = RDConstants.data.chineseFontTMProXPerfectBorderMaterial;
@@ -420,7 +660,7 @@ namespace ADOFAIPlus
 
         private static string FindClassicFontPath()
         {
-            return FindClassicFontFile("zhankuhappy_normalized.ttf", "ClassicFont.ttf", "站酷快乐体 开源版.ttf");
+            return FindClassicFontFile("legacy-chinese.ttf", "zhankuhappy_normalized.ttf", "ClassicFont.ttf", "站酷快乐体 开源版.ttf");
         }
 
         private static string FindClassicFallbackFontPath()
@@ -476,36 +716,68 @@ namespace ADOFAIPlus
         public static Font GetOrCreateClassicUIFont()
         {
             if (cachedClassicUIFont != null) return cachedClassicUIFont;
-            if (RDConstants.data == null) return null;
-            if (uiFontLoadAttempted && cachedClassicUIFont == null) return null;
-
+            if (RDConstants.data == null || uiFontLoadAttempted) return null;
             CaptureOriginalChineseConstants();
+            uiFontLoadAttempted = true;
+            AssetBundle bundle = null;
+            Font[] fonts = null;
             try
             {
-                string fontPath = FindClassicFontPath();
-                if (string.IsNullOrEmpty(fontPath))
+                string path = FindClassicFontFile("classic-ui.bundle");
+                if (string.IsNullOrEmpty(path))
+                    throw new FileNotFoundException("Fonts/classic-ui.bundle is missing.");
+                bundle = AssetBundle.LoadFromFile(path);
+                if (bundle == null) throw new InvalidOperationException("Cannot load classic UI font bundle.");
+                fonts = bundle.LoadAllAssets<Font>();
+                Font primary = null;
+                Shader shader = origChineseFont != null && origChineseFont.material != null
+                    ? origChineseFont.material.shader : Shader.Find("GUI/Text Shader");
+                if (shader == null) throw new InvalidOperationException("Game font shader is unavailable.");
+                for (int i = 0; i < fonts.Length; i++)
                 {
-                    uiFontLoadAttempted = true;
-                    return null;
+                    Font font = fonts[i];
+                    if (font == null || !font.dynamic || font.material == null)
+                        throw new InvalidOperationException("Bundled font is not a usable dynamic Unity Font.");
+                    Texture atlas = font.material.mainTexture;
+                    font.material.shader = shader;
+                    if (origChineseFont != null && origChineseFont.material != null)
+                    {
+                        font.material.CopyPropertiesFromMaterial(origChineseFont.material);
+                        font.material.renderQueue = origChineseFont.material.renderQueue;
+                    }
+                    font.material.mainTexture = atlas;
+                    if (font.name == "ClassicUI") primary = font;
                 }
-
-                if (cachedClassicBaseFont == null)
+                if (primary == null) throw new InvalidOperationException("ClassicUI font is missing from bundle.");
+                // A non-null Font from new Font(path) can still contain no usable data.
+                // Validate actual generated glyphs before exposing a font to game UI.
+                const string probe = "经典模式设置Aa09()[]\\^_`|";
+                primary.RequestCharactersInTexture(probe, 32, FontStyle.Normal);
+                for (int i = 0; i < probe.Length; i++)
                 {
-                    cachedClassicBaseFont = new Font(fontPath);
-                    cachedClassicBaseFont.name = "ClassicFont";
-                    UnityEngine.Object.DontDestroyOnLoad(cachedClassicBaseFont);
+                    CharacterInfo info;
+                    if (!primary.GetCharacterInfo(probe[i], out info, 32, FontStyle.Normal) || info.glyphWidth <= 0)
+                        throw new InvalidOperationException("Classic UI glyph validation failed: U+" + ((int)probe[i]).ToString("X4"));
                 }
-
-                cachedClassicUIFont = cachedClassicBaseFont;
-                if (Main.Logger != null) Main.Logger.Log("[ClassicFont] UI Font initialized from asset file: " + fontPath);
+                for (int i = 0; i < fonts.Length; i++)
+                {
+                    UnityEngine.Object.DontDestroyOnLoad(fonts[i]);
+                    UnityEngine.Object.DontDestroyOnLoad(fonts[i].material);
+                }
+                cachedClassicBaseFont = primary;
+                cachedClassicUIFont = primary;
+                bundle.Unload(false);
+                bundle = null;
+                if (Main.Logger != null) Main.Logger.Log("[ClassicFont] Validated bundled dynamic UI font (Chinese + ASCII fallback).");
             }
             catch (Exception ex)
             {
-                if (Main.Logger != null) Main.Logger.Error("[ClassicFont] Failed to initialize UI Font: " + ex);
+                // Leave the original game Font in place; never publish an empty font.
+                if (Main.Logger != null) Main.Logger.Error("[ClassicFont] UI font unavailable; keeping game font: " + ex);
             }
             finally
             {
-                uiFontLoadAttempted = true;
+                if (bundle != null) bundle.Unload(true);
             }
             return cachedClassicUIFont;
         }
@@ -520,6 +792,8 @@ namespace ADOFAIPlus
             if (refFont != null && refFont.material != null && refFont.material.shader != null)
             {
                 fontAsset.material.shader = refFont.material.shader;
+                fontAsset.material.CopyPropertiesFromMaterial(refFont.material);
+                fontAsset.material.renderQueue = refFont.material.renderQueue;
             }
             if (fontAsset.atlasTexture != null)
             {
@@ -672,6 +946,7 @@ namespace ADOFAIPlus
                                        "，。！？：；“”‘’（）《》【】、—…·～＋－×÷＝％" +
                                        "经典模式回到最初的美好标判宽判严判太快太慢完美过早过晚极佳很好纯净练习自定移动判定按键速度关卡曲目艺术家设置返回主菜单退出开启关闭确定取消帮助说明关于暂停重试结算偏移校准";
                     bool prePop = cachedClassicFontTMP.TryAddCharacters(coreChars);
+                    EnsureClassicUnderline(cachedClassicFontTMP);
                     if (Main.Logger != null)
                     {
                         Main.Logger.Log("[ClassicFont] Pre-populate core characters: " + prePop +
@@ -755,10 +1030,8 @@ namespace ADOFAIPlus
         private static bool IsSafeGameAssembly(Assembly asm)
         {
             if (asm == null) return false;
-            bool safe;
-            if (SafeGameAssemblies.TryGetValue(asm, out safe)) return safe;
             string name = asm.GetName().Name;
-            safe = string.Equals(name, "Assembly-CSharp", StringComparison.Ordinal) ||
+            return string.Equals(name, "Assembly-CSharp", StringComparison.Ordinal) ||
                    string.Equals(name, "Assembly-CSharp-firstpass", StringComparison.Ordinal) ||
                    string.Equals(name, "Unity.TextMeshPro", StringComparison.Ordinal) ||
                    string.Equals(name, "DOTween", StringComparison.Ordinal) ||
@@ -766,8 +1039,6 @@ namespace ADOFAIPlus
                    string.Equals(name, "RDTools", StringComparison.Ordinal) ||
                    name.StartsWith("UnityEngine", StringComparison.Ordinal) ||
                    name.StartsWith("Unity.", StringComparison.Ordinal);
-            SafeGameAssemblies[asm] = safe;
-            return safe;
         }
 
         private static bool IsAssemblyCSharp(Assembly asm)
@@ -789,14 +1060,17 @@ namespace ADOFAIPlus
                    name.IndexOf("PlanetTweaks", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    name.IndexOf("UnityExplorer", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    name.IndexOf("UniverseLib", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   name.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0;
+                   name.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("JipperResourcePack", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("CharonKV", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("JALib", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static bool IsThirdPartyModObject(GameObject go)
         {
             if (go == null) return true;
-            bool inDontDestroyOnLoad = (go.scene.name == "DontDestroyOnLoad");
             bool foundGameMonoBehaviour = false;
+            bool foundThirdPartyComponent = false;
 
             Transform cur = go.transform;
             int depth = 0;
@@ -812,20 +1086,19 @@ namespace ADOFAIPlus
                         Component c = comps[i];
                         if (c == null) continue;
                         Assembly asm = c.GetType().Assembly;
-                        if (!IsSafeGameAssembly(asm))
-                            return true;
                         if (IsAssemblyCSharp(asm))
                             foundGameMonoBehaviour = true;
+                        else if (!IsSafeGameAssembly(asm))
+                            foundThirdPartyComponent = true;
                     }
                 }
                 cur = cur.parent;
                 depth++;
             }
 
-            if (inDontDestroyOnLoad && !foundGameMonoBehaviour)
-                return true;
-
-            return false;
+            // Game UI also lives in DontDestroyOnLoad. The scene name alone
+            // cannot identify third-party UI without excluding game text.
+            return foundThirdPartyComponent && !foundGameMonoBehaviour;
         }
 
         private static bool FontNameStartsWithAny(string name, params string[] prefixes)
@@ -848,19 +1121,15 @@ namespace ADOFAIPlus
             string fn = f.name;
             if (!string.IsNullOrEmpty(fn))
             {
-                if (fn.IndexOf("Arial", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    fn.IndexOf("LegacyRuntime", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    fn.IndexOf("LiberationSans", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    fn.IndexOf("Microsoft YaHei", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    fn.IndexOf("SimHei", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
+                if (FontNameStartsWithAny(fn, "Rewired", "Symbol", "Emoji", "Icon"))
                     return false;
-                }
             }
 
             if (!requireKnownGameFont) return true;
 
             if (origChineseFont != null && f == origChineseFont) return true;
+            if (FontNameStartsWithAny(fn, "Arial", "LiberationSans", "LegacyRuntime", "Microsoft YaHei", "SimHei"))
+                return true;
             if (RDConstants.data != null &&
                 (f == RDConstants.data.chineseFont ||
                  f == RDConstants.data.latinFont ||
@@ -888,8 +1157,6 @@ namespace ADOFAIPlus
                     name.IndexOf("Symbol", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     name.IndexOf("Sprite", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     name.IndexOf("Emoji", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    name.IndexOf("LiberationSans", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    name.IndexOf("Arial", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     name.IndexOf("Bangers", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     name.IndexOf("Anton", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     name.IndexOf("Oswald", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -904,6 +1171,8 @@ namespace ADOFAIPlus
             if (!requireKnownGameFont) return false;
 
             if (origChineseFontTMP != null && fontAsset == origChineseFontTMP) return false;
+            if (FontNameStartsWithAny(name, "Arial", "LiberationSans", "LegacyRuntime", "Microsoft YaHei", "SimHei"))
+                return false;
             if (origChineseFontTMPDuplicate != null && fontAsset == origChineseFontTMPDuplicate) return false;
             if (RDConstants.data != null &&
                 (fontAsset == RDConstants.data.chineseFontTMPro ||
@@ -921,6 +1190,326 @@ namespace ADOFAIPlus
             return true;
         }
 
+        private enum ClassicTextFontKind { Keep, Classic, Latin, Korean, Chinese }
+
+        private static string StripRichTextTags(string value)
+        {
+            return string.IsNullOrEmpty(value) ? string.Empty : Regex.Replace(value, "<[^>]+>", string.Empty);
+        }
+
+        private static bool ContainsRange(string value, char first, char last)
+        {
+            for (int i = 0; i < value.Length; i++) if (value[i] >= first && value[i] <= last) return true;
+            return false;
+        }
+
+        private static bool ContainsTraditionalChinese(string value)
+        {
+            // Only glyphs that distinguish traditional Chinese from simplified Chinese.
+            // Common glyphs here would make ordinary simplified UI text fall back to the game font.
+            const string markers = "體臺灣萬與為這個從說學會開關換擇點畫實進於遊樂選無專後國際記錄時廣機級別難過發當錯誤資訊標題內預設網絡軟視頻變舊驗編輯暫繼離對語樣顏顯隱輸確";
+            for (int i = 0; i < value.Length; i++) if (markers.IndexOf(value[i]) >= 0) return true;
+            return false;
+        }
+
+        private static ClassicTextFontKind GetClassicTextFontKind(string rawText, Font originalFont, bool allowLatin)
+        {
+            string text = StripRichTextTags(rawText);
+            if (string.IsNullOrWhiteSpace(text)) return ClassicTextFontKind.Classic;
+            bool han = false, kana = false, hangul = false, latin = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                han |= (c >= '㐀' && c <= '鿿');
+                kana |= (c >= '぀' && c <= 'ヿ');
+                hangul |= (c >= '가' && c <= '힯') || (c >= 'ᄀ' && c <= 'ᇿ');
+                latin |= (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            }
+            if (kana) return ClassicTextFontKind.Chinese;
+            if (han) return ContainsTraditionalChinese(text) ? ClassicTextFontKind.Chinese : ClassicTextFontKind.Classic;
+            if (hangul) return ClassicTextFontKind.Korean;
+            return allowLatin && latin ? ClassicTextFontKind.Latin : ClassicTextFontKind.Classic;
+        }
+        private static bool IsAlphaBuildWatermark(GameObject go, string rawText)
+        {
+            string text = StripRichTextTags(rawText);
+            if (text.IndexOf("Alpha", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                text.IndexOf("Build", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            for (Transform node = go != null ? go.transform : null; node != null; node = node.parent)
+            {
+                string name = node.name ?? string.Empty;
+                if (name.IndexOf("Alpha", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    name.IndexOf("Build", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static void CaptureTextStyle(object value)
+        {
+            Component component = value as Component;
+            if (component != null && IsEditorObject(component.gameObject)) return;
+            Text ui = value as Text;
+            TMP_Text tmp = value as TMP_Text;
+            TextMesh mesh = value as TextMesh;
+            if (ui != null && !OriginalUIFonts.ContainsKey(ui.GetInstanceID()))
+                OriginalUIFonts[ui.GetInstanceID()] = ui.font == cachedClassicUIFont ? origChineseFont : ui.font;
+            if (ui != null && !OriginalUIMaterials.ContainsKey(ui.GetInstanceID()))
+                OriginalUIMaterials[ui.GetInstanceID()] = ui.material;
+            if (mesh != null && !OriginalTextMeshFonts.ContainsKey(mesh.GetInstanceID()))
+                OriginalTextMeshFonts[mesh.GetInstanceID()] = mesh.font == cachedClassicUIFont ? origChineseFont : mesh.font;
+            if (tmp != null)
+            {
+                int id = tmp.GetInstanceID();
+                if (!OriginalTMPFonts.ContainsKey(id)) OriginalTMPFonts[id] = tmp.font == cachedClassicFontTMP ? origChineseFontTMP : tmp.font;
+                if (!OriginalTMPMaterials.ContainsKey(id))
+                {
+                    Material material = tmp.fontSharedMaterial;
+                    if (tmp.font == cachedClassicFontTMP && material != null && ClassicMaterialIds.Contains(material.GetInstanceID()))
+                        material = string.Equals(tmp.name, "xPerfectBorder", StringComparison.Ordinal) ? origChineseBorderMaterial :
+                            (origChineseFontTMP != null ? origChineseFontTMP.material : material);
+                    OriginalTMPMaterials[id] = material;
+                }
+                if (!OriginalTMPCharacterSpacings.ContainsKey(id)) OriginalTMPCharacterSpacings[id] = tmp.characterSpacing;
+            }
+        }
+
+        private static void RestoreWatermarkStyle(object value)
+        {
+            Text ui = value as Text;
+            TMP_Text tmp = value as TMP_Text;
+            TextMesh mesh = value as TextMesh;
+            Font font;
+            if (ui != null && OriginalUIFonts.TryGetValue(ui.GetInstanceID(), out font) && font != null)
+                ui.font = font;
+            Material uiMaterial;
+            if (ui != null && OriginalUIMaterials.TryGetValue(ui.GetInstanceID(), out uiMaterial)) ui.material = uiMaterial;
+            if (mesh != null && OriginalTextMeshFonts.TryGetValue(mesh.GetInstanceID(), out font) && font != null)
+            {
+                mesh.font = font;
+                Renderer renderer = mesh.GetComponent<Renderer>();
+                if (renderer != null) renderer.sharedMaterial = font.material;
+            }
+            if (tmp != null)
+            {
+                int id = tmp.GetInstanceID();
+                TMP_FontAsset asset;
+                Material material;
+                float spacing;
+                if (OriginalTMPFonts.TryGetValue(id, out asset) && asset != null) tmp.font = asset;
+                if (OriginalTMPMaterials.TryGetValue(id, out material) && material != null) tmp.fontSharedMaterial = material;
+                if (OriginalTMPCharacterSpacings.TryGetValue(id, out spacing)) tmp.characterSpacing = spacing;
+            }
+        }
+
+        // Refresh only the object whose content actually changed, never the scene
+        // on a timer. OnEnable/localization/menu hooks still cover object creation.
+        [HarmonyPatch]
+        public static class Patch_ClassicText_ContentChanged
+        {
+            private static bool busy;
+            public static IEnumerable<MethodBase> TargetMethods()
+            {
+                var seen = new HashSet<MethodBase>();
+                foreach (Type type in new[] { typeof(Text), typeof(TMP_Text), typeof(TextMeshPro), typeof(TextMeshProUGUI) })
+                {
+                    MethodInfo setter = AccessTools.PropertySetter(type, "text");
+                    if (setter != null && seen.Add(setter)) yield return setter;
+                }
+                foreach (MethodInfo method in typeof(TMP_Text).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                    if (method.Name == "SetText" && !method.IsGenericMethod && seen.Add(method)) yield return method;
+            }
+            public static void Prefix(object __instance, out string __state)
+            {
+                __state = null;
+                if (busy || !IsClassicFontActive() ) return;
+                Component component = __instance as Component;
+                if (component == null || IsEditorObject(component.gameObject) || IsThirdPartyModObject(component.gameObject)) return;
+                Text ui = __instance as Text;
+                TMP_Text tmp = __instance as TMP_Text;
+                TextMesh mesh = __instance as TextMesh;
+                __state = ui != null ? ui.text : tmp != null ? tmp.text : mesh != null ? mesh.text : null;
+                CaptureTextStyle(__instance);
+            }
+            public static void Postfix(object __instance, string __state)
+            {
+                if (busy || __state == null || !IsClassicFontActive() ) return;
+                busy = true;
+                try
+                {
+                    Text ui = __instance as Text;
+                    TMP_Text tmp = __instance as TMP_Text;
+                    TextMesh mesh = __instance as TextMesh;
+                    string value = ui != null ? ui.text : tmp != null ? tmp.text : mesh != null ? mesh.text : null;
+                    if (value == __state) return;
+                    if (ui != null) ApplyClassicFontToText(ui, true, GetOrCreateClassicUIFont(), false);
+                    if (tmp != null) ApplyClassicFontToTMP(tmp, true, GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), false, null);
+                    if (mesh != null) ApplyClassicFontToTextMesh(mesh, true, GetOrCreateClassicUIFont(), false);
+                }
+                finally { busy = false; }
+            }
+        }
+        private static Font GetNativeClassicUIFont(ClassicTextFontKind kind)
+        {
+            if (RDConstants.data != null && kind == ClassicTextFontKind.Latin) return RDConstants.data.latinFont;
+            if (RDConstants.data != null && kind == ClassicTextFontKind.Korean) return RDConstants.data.koreanFont;
+            return origChineseFont;
+        }
+        private static TMP_FontAsset GetNativeClassicTMPFont(ClassicTextFontKind kind)
+        {
+            if (RDConstants.data != null && kind == ClassicTextFontKind.Latin) return RDConstants.data.latinFontTMPro;
+            if (RDConstants.data != null && kind == ClassicTextFontKind.Korean) return RDConstants.data.koreanFontTMPro;
+            return origChineseFontTMP;
+        }
+        private static Font GetPreferredClassicUIFont(ClassicTextFontKind kind, Font classic)
+        {
+            if (kind == ClassicTextFontKind.Classic) return classic;
+            if (kind == ClassicTextFontKind.Chinese) return origChineseFont;
+            if (RDConstants.data == null) return null;
+            if (kind == ClassicTextFontKind.Korean) return RDConstants.data.koreanFont;
+            if (kind == ClassicTextFontKind.Latin) return RDConstants.data.latinFont;
+            return null;
+        }
+
+        private static bool IsPauseVersionText(GameObject go, string text)
+        {
+            if (go == null || go.GetComponentInParent<PauseMenu>() == null) return false;
+            string name = go.name ?? string.Empty;
+            if (name.IndexOf("version", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            string value = StripRichTextTags(text).Trim();
+            return Regex.IsMatch(value, @"^v?\d+(\.\d+){1,3}([a-zA-Z0-9 ._-]*)$", RegexOptions.IgnoreCase);
+        }
+
+        private static TMP_FontAsset GetPreferredClassicTMPFont(ClassicTextFontKind kind, TMP_FontAsset classic)
+        {
+            if (kind == ClassicTextFontKind.Classic) return classic;
+            if (kind == ClassicTextFontKind.Chinese) return origChineseFontTMP;
+            if (RDConstants.data == null) return null;
+            if (kind == ClassicTextFontKind.Korean) return RDConstants.data.koreanFontTMPro;
+            if (kind == ClassicTextFontKind.Latin) return RDConstants.data.latinFontTMPro;
+            return null;
+        }
+
+        private struct UITextLayoutState
+        {
+            public int Size, MinSize, MaxSize;
+            public bool AutoSizing;
+            public HorizontalWrapMode Wrapping;
+        }
+        private struct TMPLayoutState
+        {
+            public float Size, MinSize, MaxSize;
+            public bool AutoSizing, Wrapping;
+        }
+
+        private static bool IsPauseButtonLabel(Component text)
+        {
+            if (text == null || text.GetComponentInParent<PauseMenu>() == null) return false;
+            if (text.GetComponentInParent<SettingsMenu>() != null ||
+                text.GetComponentInParent<PauseSettingButton>() != null ||
+                text.GetComponentInParent<InputField>() != null ||
+                text.GetComponentInParent<TMP_InputField>() != null) return false;
+            PauseButton pauseButton = text.GetComponentInParent<PauseButton>();
+            if (pauseButton != null) return pauseButton.label == text;
+            return text.GetComponentInParent<Button>() != null;
+        }
+
+        private static void ApplyPauseTextLayout(Text text, bool useClassic)
+        {
+            if (text == null) return;
+            int id = text.GetInstanceID();
+            UITextLayoutState state;
+            if (!useClassic || !IsPauseButtonLabel(text))
+            {
+                if (!OriginalUILayouts.TryGetValue(id, out state)) return;
+                text.resizeTextForBestFit = state.AutoSizing;
+                text.resizeTextMinSize = state.MinSize;
+                text.resizeTextMaxSize = state.MaxSize;
+                text.horizontalOverflow = state.Wrapping;
+                text.fontSize = state.Size;
+                OriginalUILayouts.Remove(id);
+                return;
+            }
+            if (!OriginalUILayouts.TryGetValue(id, out state))
+            {
+                state = new UITextLayoutState {
+                    Size = text.fontSize, AutoSizing = text.resizeTextForBestFit,
+                    MinSize = text.resizeTextMinSize, MaxSize = text.resizeTextMaxSize,
+                    Wrapping = text.horizontalOverflow
+                };
+                OriginalUILayouts[id] = state;
+            }
+            text.resizeTextForBestFit = true;
+            text.resizeTextMinSize = Mathf.Max(10, Mathf.RoundToInt(state.Size * 0.65f));
+            text.resizeTextMaxSize = state.Size;
+            text.horizontalOverflow = HorizontalWrapMode.Overflow;
+        }
+
+        private static void ApplyPauseTMPLayout(TMP_Text text, bool useClassic)
+        {
+            if (text == null) return;
+            int id = text.GetInstanceID();
+            TMPLayoutState state;
+            if (!useClassic || !IsPauseButtonLabel(text))
+            {
+                if (!OriginalTMPLayouts.TryGetValue(id, out state)) return;
+                text.enableAutoSizing = state.AutoSizing;
+                text.fontSizeMin = state.MinSize;
+                text.fontSizeMax = state.MaxSize;
+                text.enableWordWrapping = state.Wrapping;
+                text.fontSize = state.Size;
+                OriginalTMPLayouts.Remove(id);
+                return;
+            }
+            if (!OriginalTMPLayouts.TryGetValue(id, out state))
+            {
+                state = new TMPLayoutState {
+                    Size = text.fontSize, AutoSizing = text.enableAutoSizing,
+                    MinSize = text.fontSizeMin, MaxSize = text.fontSizeMax,
+                    Wrapping = text.enableWordWrapping
+                };
+                OriginalTMPLayouts[id] = state;
+            }
+            text.enableAutoSizing = true;
+            float maximum = state.MaxSize > 0f ? Mathf.Min(state.MaxSize, state.Size) : state.Size;
+            text.fontSizeMin = Mathf.Max(10f, maximum * 0.65f);
+            text.fontSizeMax = maximum;
+            text.enableWordWrapping = false;
+        }
+
+        private static void EnsureClassicUnderline(TMP_FontAsset font)
+        {
+            if (font == null) return;
+            font.TryAddCharacters("_-");
+            TMP_Character underline;
+            if (!font.characterLookupTable.TryGetValue(0x5F, out underline))
+            {
+                // TMP's underline path searches this atlas only (no fallback).
+                // A horizontal stroke already in the main atlas is a valid
+                // underline texture; TMP positions it using FaceInfo metrics.
+                TMP_Character stroke;
+                if (font.characterLookupTable.TryGetValue(0x2D, out stroke))
+                {
+                    underline = new TMP_Character(0x5F, font, stroke.glyph);
+                    font.characterTable.Add(underline);
+                    font.characterLookupTable.Add(0x5F, underline);
+                }
+            }
+            UnityEngine.TextCore.FaceInfo face = font.faceInfo;
+            float pointSize = face.pointSize > 0 ? face.pointSize : 48f;
+            float minimum = pointSize / 24f;
+            float thickness = face.underlineThickness;
+            if (origChineseFontTMP != null)
+            {
+                UnityEngine.TextCore.FaceInfo original = origChineseFontTMP.faceInfo;
+                if (original.pointSize > 0 && original.underlineThickness > 0)
+                    thickness = Mathf.Max(thickness, original.underlineThickness * pointSize / original.pointSize);
+            }
+            if (float.IsNaN(thickness) || float.IsInfinity(thickness)) thickness = minimum;
+            face.underlineThickness = Mathf.Max(minimum, thickness);
+            if (float.IsNaN(face.underlineOffset) || float.IsInfinity(face.underlineOffset) || face.underlineOffset >= 0)
+                face.underlineOffset = -pointSize / 8f;
+            font.faceInfo = face;
+        }
         public static Material GetOrCloneClassicMaterial(Material srcMat, TMP_FontAsset cft)
         {
             if (cft == null) return srcMat;
@@ -933,12 +1522,6 @@ namespace ADOFAIPlus
                     srcMat.SetTexture(ShaderUtilities.ID_MainTex, cft.atlasTexture);
                 }
                 return srcMat;
-            }
-
-            if ((origChineseFontTMP != null && srcMat == origChineseFontTMP.material) ||
-                (origChineseFontTMPDuplicate != null && srcMat == origChineseFontTMPDuplicate.material))
-            {
-                return cft.material;
             }
 
             int srcId = srcMat.GetInstanceID();
@@ -998,76 +1581,74 @@ namespace ADOFAIPlus
 
         public static void ApplyClassicFontToText(Text t, bool useClassic, Font cf, bool requireKnownGameFont)
         {
+            useClassic = useClassic && IsClassicFontActive();
+            if (!useClassic) { RestoreChangedClassicObject(t); return; }
             if (t == null || IsEditorObject(t.gameObject) || IsThirdPartyModObject(t.gameObject)) return;
+            if (IsAlphaBuildWatermark(t.gameObject, t.text)) { RestoreWatermarkStyle(t); return; }
+            if (useClassic && string.IsNullOrEmpty(t.text)) return;
+            CaptureTextStyle(t);
             int id = t.GetInstanceID();
+            ChangedClassicObjects.Add(id);
             if (useClassic)
             {
-                if (cf == null || t.font == cf) return;
-                if (IsCustomDecorationFont(t.gameObject, t.font)) return;
-                if (!IsReplaceableUIFont(t.font, requireKnownGameFont)) return;
-                if (!OriginalUIFonts.ContainsKey(id))
-                {
-                    OriginalUIFonts[id] = t.font;
-                }
-                t.font = cf;
-            }
-            else
-            {
-                Font orig;
-                if (OriginalUIFonts.TryGetValue(id, out orig) && orig != null)
-                {
-                    if (t.font != orig) t.font = orig;
-                }
-                else if (cf != null && t.font == cf && (origChineseFont != null || (RDConstants.data != null && RDConstants.data.chineseFont != null)))
-                {
-                    t.font = origChineseFont != null ? origChineseFont : RDConstants.data.chineseFont;
-                }
+                Font originalFont;
+                if (!OriginalUIFonts.TryGetValue(id, out originalFont) || originalFont == null) originalFont = t.font;
+                if (cf == null || originalFont == null) return;
+                bool classicSource = originalFont == cf || originalFont == cachedClassicBaseFont;
+                if (!classicSource && IsCustomDecorationFont(t.gameObject, originalFont)) return;
+                if (!classicSource && !IsReplaceableUIFont(originalFont, requireKnownGameFont)) return;
+                ClassicTextFontKind kind = GetClassicTextFontKind(t.text, originalFont, AllowsLatinFallback(t.gameObject));
+                if (IsPauseVersionText(t.gameObject, t.text)) kind = ClassicTextFontKind.Latin;
+                Font target = GetPreferredClassicUIFont(kind, cf);
+                if (target == null || target == originalFont) return;
+                if (!OriginalUIFonts.ContainsKey(id)) OriginalUIFonts[id] = classicSource ? (GetNativeClassicUIFont(kind) ?? origChineseFont) : originalFont;
+                t.font = target;
+                ApplyPauseTextLayout(t, kind == ClassicTextFontKind.Classic);
             }
         }
 
         public static void ApplyClassicFontToTextMesh(TextMesh tm, bool useClassic, Font cf, bool requireKnownGameFont)
         {
+            useClassic = useClassic && IsClassicFontActive();
+            if (!useClassic) { RestoreChangedClassicObject(tm); return; }
             if (tm == null || IsEditorObject(tm.gameObject) || IsThirdPartyModObject(tm.gameObject)) return;
+            if (IsAlphaBuildWatermark(tm.gameObject, tm.text)) { RestoreWatermarkStyle(tm); return; }
+            if (useClassic && string.IsNullOrEmpty(tm.text)) return;
+            CaptureTextStyle(tm);
             int id = tm.GetInstanceID();
+            ChangedClassicObjects.Add(id);
             if (useClassic)
             {
-                if (cf == null || tm.font == cf) return;
-                if (IsCustomDecorationFont(tm.gameObject, tm.font)) return;
-                if (!IsReplaceableUIFont(tm.font, requireKnownGameFont)) return;
-                if (!OriginalTextMeshFonts.ContainsKey(id))
-                {
-                    OriginalTextMeshFonts[id] = tm.font;
-                }
-                tm.font = cf;
+                Font originalFont;
+                if (!OriginalTextMeshFonts.TryGetValue(id, out originalFont) || originalFont == null) originalFont = tm.font;
+                if (cf == null || originalFont == null) return;
+                bool classicSource = originalFont == cf || originalFont == cachedClassicBaseFont;
+                if (!classicSource && IsCustomDecorationFont(tm.gameObject, originalFont)) return;
+                if (!classicSource && !IsReplaceableUIFont(originalFont, requireKnownGameFont)) return;
+                ClassicTextFontKind kind = GetClassicTextFontKind(tm.text, originalFont, AllowsLatinFallback(tm.gameObject));
+                if (IsPauseVersionText(tm.gameObject, tm.text)) kind = ClassicTextFontKind.Latin;
+                Font target = GetPreferredClassicUIFont(kind, cf);
+                if (target == null || target == originalFont) return;
+                if (!OriginalTextMeshFonts.ContainsKey(id)) OriginalTextMeshFonts[id] = classicSource ? (GetNativeClassicUIFont(kind) ?? origChineseFont) : originalFont;
+                tm.font = target;
                 Renderer r = tm.GetComponent<Renderer>();
-                if (r != null && cf.material != null) r.sharedMaterial = cf.material;
-            }
-            else
-            {
-                Font orig;
-                if (OriginalTextMeshFonts.TryGetValue(id, out orig) && orig != null)
-                {
-                    if (tm.font != orig)
-                    {
-                        tm.font = orig;
-                        Renderer r = tm.GetComponent<Renderer>();
-                        if (r != null && orig.material != null) r.sharedMaterial = orig.material;
-                    }
-                }
-                else if (cf != null && tm.font == cf && (origChineseFont != null || (RDConstants.data != null && RDConstants.data.chineseFont != null)))
-                {
-                    Font restoreF = origChineseFont != null ? origChineseFont : RDConstants.data.chineseFont;
-                    tm.font = restoreF;
-                    Renderer r = tm.GetComponent<Renderer>();
-                    if (r != null && restoreF.material != null) r.sharedMaterial = restoreF.material;
-                }
+                if (r != null && target.material != null) r.sharedMaterial = target.material;
             }
         }
 
         public static void ApplyClassicFontToTMP(TMP_Text tmp, bool useClassic, TMP_FontAsset cft, Material borderMat, bool requireKnownGameFont, Material overrideSrcMat)
         {
+            useClassic = useClassic && IsClassicFontActive();
+            if (!useClassic) { RestoreChangedClassicObject(tmp); return; }
             if (tmp == null || IsEditorObject(tmp.gameObject) || IsThirdPartyModObject(tmp.gameObject)) return;
+            if (IsAlphaBuildWatermark(tmp.gameObject, tmp.text)) { RestoreWatermarkStyle(tmp); return; }
+            if (useClassic && string.IsNullOrEmpty(tmp.text)) return;
+            CaptureTextStyle(tmp);
             int id = tmp.GetInstanceID();
+            ChangedClassicObjects.Add(id);
+            float originalSpacing;
+            if (!OriginalTMPCharacterSpacings.TryGetValue(id, out originalSpacing))
+                originalSpacing = tmp.characterSpacing;
 
             scrHitTextMesh hitParent = tmp.GetComponentInParent<scrHitTextMesh>();
             bool isXPerfectBorder = (hitParent != null && hitParent.xPerfectBorder == tmp) ||
@@ -1077,84 +1658,74 @@ namespace ADOFAIPlus
             {
                 if (useClassic)
                 {
-                    if (!OriginalTMPFonts.ContainsKey(id)) OriginalTMPFonts[id] = tmp.font;
-                    if (!OriginalTMPMaterials.ContainsKey(id)) OriginalTMPMaterials[id] = tmp.fontSharedMaterial;
-                    if (cft != null && tmp.font != cft) tmp.font = cft;
-                    Material curM = tmp.fontSharedMaterial;
-                    if (borderMat != null &&
-                        (curM == null || (curM != borderMat && !ClassicMaterialIds.Contains(curM.GetInstanceID()))))
-                    {
-                        tmp.fontSharedMaterial = borderMat;
-                    }
-                }
-                else
+                    if (!OriginalTMPCharacterSpacings.ContainsKey(id)) OriginalTMPCharacterSpacings[id] = originalSpacing;
+                    if (!OriginalTMPFonts.ContainsKey(id)) OriginalTMPFonts[id] = tmp.font == cachedClassicFontTMP ? origChineseFontTMP : tmp.font;
+                    if (!OriginalTMPMaterials.ContainsKey(id))
                 {
-                    TMP_FontAsset origF;
-                    if (OriginalTMPFonts.TryGetValue(id, out origF) && origF != null && tmp.font != origF)
+                    Material material = tmp.fontSharedMaterial;
+                    if (tmp.font == cachedClassicFontTMP && material != null && ClassicMaterialIds.Contains(material.GetInstanceID()))
+                        material = string.Equals(tmp.name, "xPerfectBorder", StringComparison.Ordinal) ? origChineseBorderMaterial :
+                            (origChineseFontTMP != null ? origChineseFontTMP.material : material);
+                    OriginalTMPMaterials[id] = material;
+                }
+                    Material source = overrideSrcMat != null ? overrideSrcMat : tmp.fontSharedMaterial;
+                    bool alreadyAdapted = cft != null && tmp.font == cft && source != null &&
+                        source.mainTexture == cft.atlasTexture &&
+                        ClassicMaterialIds.Contains(source.GetInstanceID());
+                    if (!alreadyAdapted && cft != null)
                     {
-                        tmp.font = origF;
+                        Material adapted = GetOrCloneClassicMaterial(source ?? borderMat, cft);
+                        if (tmp.font != cft) tmp.font = cft;
+                        if (adapted != null)
+                        {
+                            tmp.fontMaterial = adapted;
+                            Material instance = tmp.fontSharedMaterial;
+                            if (instance != null) ClassicMaterialIds.Add(instance.GetInstanceID());
+                        }
                     }
-                    else if (cft != null && tmp.font == cft && origChineseFontTMP != null)
-                    {
-                        tmp.font = origChineseFontTMP;
-                    }
-
-                    Material origM;
-                    if (OriginalTMPMaterials.TryGetValue(id, out origM) && origM != null && tmp.fontSharedMaterial != origM)
-                    {
-                        tmp.fontSharedMaterial = origM;
-                    }
-                    else if (origChineseBorderMaterial != null && tmp.font == origChineseFontTMP)
-                    {
-                        tmp.fontSharedMaterial = origChineseBorderMaterial;
-                    }
+                    tmp.characterSpacing = 0f;
                 }
                 return;
             }
 
             if (useClassic)
             {
-                if (cft == null) return;
-                bool alreadyClassic = (tmp.font == cft);
-                if (!alreadyClassic && ShouldSkipTMPFontReplacement(tmp.font, requireKnownGameFont)) return;
-
-                Material srcMat = overrideSrcMat != null ? overrideSrcMat : tmp.fontSharedMaterial;
-                if (!alreadyClassic)
+                TMP_FontAsset originalFont;
+                if (!OriginalTMPFonts.TryGetValue(id, out originalFont) || originalFont == null) originalFont = tmp.font;
+                if (cft == null || originalFont == null) return;
+                bool classicSource = originalFont == cft || originalFont == cachedClassicFontTMP || originalFont == cachedClassicFallbackFontTMP;
+                if (!classicSource && ShouldSkipTMPFontReplacement(originalFont, requireKnownGameFont)) return;
+                ClassicTextFontKind kind = GetClassicTextFontKind(tmp.text, null, AllowsLatinFallback(tmp.gameObject));
+                if (IsPauseVersionText(tmp.gameObject, tmp.text)) kind = ClassicTextFontKind.Latin;
+                if ((kind == ClassicTextFontKind.Keep || kind == ClassicTextFontKind.Classic) &&
+                    RDConstants.data != null && originalFont == RDConstants.data.japaneseFontTMPro)
+                    kind = ClassicTextFontKind.Chinese;
+                TMP_FontAsset target = GetPreferredClassicTMPFont(kind, cft);
+                if (target == null || target == originalFont) return;
+                if (!OriginalTMPFonts.ContainsKey(id)) OriginalTMPFonts[id] = classicSource ? (GetNativeClassicTMPFont(kind) ?? origChineseFontTMP) : originalFont;
+                if (!OriginalTMPMaterials.ContainsKey(id)) OriginalTMPMaterials[id] = classicSource ? (OriginalTMPFonts[id] != null ? OriginalTMPFonts[id].material : tmp.fontSharedMaterial) : tmp.fontSharedMaterial;
+                if (!OriginalTMPCharacterSpacings.ContainsKey(id)) OriginalTMPCharacterSpacings[id] = originalSpacing;
+                if (target == cft)
                 {
-                    if (!OriginalTMPFonts.ContainsKey(id)) OriginalTMPFonts[id] = tmp.font;
-                    if (!OriginalTMPMaterials.ContainsKey(id)) OriginalTMPMaterials[id] = tmp.fontSharedMaterial;
-                    tmp.font = cft;
+                    Material srcMat = overrideSrcMat != null ? overrideSrcMat : tmp.fontSharedMaterial;
+                    if (tmp.font != cft) tmp.font = cft;
+                    Material targetMat = GetOrCloneClassicMaterial(srcMat, cft);
+                    if (targetMat != null && tmp.fontSharedMaterial != targetMat) tmp.fontSharedMaterial = targetMat;
+                    tmp.characterSpacing = 0f;
                 }
-
-                Material targetMat = GetOrCloneClassicMaterial(srcMat, cft);
-                if (targetMat != null && tmp.fontSharedMaterial != targetMat)
+                else
                 {
-                    tmp.fontSharedMaterial = targetMat;
+                    tmp.font = target;
+                    if (target.material != null) tmp.fontSharedMaterial = target.material;
+                    tmp.characterSpacing = originalSpacing;
                 }
-            }
-            else
-            {
-                TMP_FontAsset origF;
-                if (OriginalTMPFonts.TryGetValue(id, out origF) && origF != null)
-                {
-                    if (tmp.font != origF) tmp.font = origF;
-                }
-                else if (cft != null && tmp.font == cft && origChineseFontTMP != null)
-                {
-                    tmp.font = origChineseFontTMP;
-                }
-
-                Material origM;
-                if (OriginalTMPMaterials.TryGetValue(id, out origM) && origM != null && tmp.fontSharedMaterial != origM)
-                {
-                    tmp.fontSharedMaterial = origM;
-                }
+                ApplyPauseTMPLayout(tmp, target == cft);
             }
         }
 
         public static void ApplyClassicFontToHierarchy(GameObject root, bool useClassic, Font cf, TMP_FontAsset cft, Material borderMat, bool requireKnownGameFont)
         {
-            if (root == null || IsEditorObject(root) || IsThirdPartyModObject(root)) return;
+            if (root == null || IsAuthoredLevelText(root) || IsThirdPartyModObject(root)) return;
             Text[] texts = root.GetComponentsInChildren<Text>(true);
             if (texts != null)
             {
@@ -1185,6 +1756,7 @@ namespace ADOFAIPlus
             }
             if (useClassic)
             {
+                ClassicFallbackHosts.Add(hostFont);
                 hostFont.fallbackFontAssetTable.Remove(cft);
                 hostFont.fallbackFontAssetTable.Insert(0, cft);
             }
@@ -1196,19 +1768,22 @@ namespace ADOFAIPlus
 
         public static void ApplyClassicFontPreference()
         {
+            if (!IsClassicFontActive()) LegacyAppearance.Refresh(false);
             try
             {
                 if (RDConstants.data == null)
                     return;
 
+                RememberClassicFontState();
                 CaptureOriginalChineseConstants();
 
-                bool isSimplifiedChinese = (Loc.CurrentLanguage == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.ChineseSimplified);
-                bool useClassic = isSimplifiedChinese && IsClassicFontActive() && !IsLevelEditor();
+                bool isSimplifiedChinese = IsClassicLanguageSupported();
+                bool useClassic = isSimplifiedChinese && IsClassicFontActive();
+                bool useGlobalClassic = useClassic && !IsLevelEditor();
 
-                if (!isSimplifiedChinese && !useClassic)
+                if (!useClassic)
                 {
-                    if (!classicConstantsSwapped && OriginalUIFonts.Count == 0 && OriginalTMPFonts.Count == 0 && OriginalTextMeshFonts.Count == 0)
+                    if (!classicConstantsSwapped && OriginalUIFonts.Count == 0 && OriginalTMPFonts.Count == 0 && OriginalTextMeshFonts.Count == 0 && ClassicFallbackHosts.Count == 0 && ChangedClassicObjects.Count == 0)
                         return;
                 }
 
@@ -1221,10 +1796,10 @@ namespace ADOFAIPlus
                 Material targetBorderMat = useClassic ? GetOrCreateClassicBorderMaterial() : origChineseBorderMaterial;
                 if (targetBorderMat == null) targetBorderMat = origChineseBorderMaterial;
 
-                if (useClassic)
+                if (useGlobalClassic)
                 {
-                    if (targetUIFont != null) RDConstants.data.chineseFont = targetUIFont;
-                    if (targetFontTMP != null)
+                    if (useGlobalClassic && targetUIFont != null) RDConstants.data.chineseFont = targetUIFont;
+                    if (useGlobalClassic && targetFontTMP != null)
                     {
                         RDConstants.data.chineseFontTMPro = targetFontTMP;
                         RDConstants.data.chineseFontTMProDuplicate = targetFontTMP;
@@ -1241,20 +1816,20 @@ namespace ADOFAIPlus
                     classicConstantsSwapped = false;
                 }
 
-                if (isSimplifiedChinese)
                 {
-                    FontData fd = RDString.GetFontDataForLanguage(SystemLanguage.ChineseSimplified);
-                    if (targetUIFont != null)
+                    FontData fd = RDString.GetFontDataForLanguage(RDString.language);
+                    if (useGlobalClassic && targetUIFont != null)
                     {
                         fd.font = targetUIFont;
                         fd.lineSpacing = 1.0f;
                     }
-                    if (targetFontTMP != null)
+                    if (useGlobalClassic && targetFontTMP != null)
                     {
                         fd.fontTMP = targetFontTMP;
                         fd.fontScale = 1.0f;
                         fd.lineSpacingTMP = 1.0f;
                     }
+                    if (IsLevelEditor()) RestoreAuthoredFontData(ref fd);
                     if (RDStringFontDataField != null)
                     {
                         RDStringFontDataField.SetValue(null, fd);
@@ -1263,9 +1838,9 @@ namespace ADOFAIPlus
 
                 if (cachedClassicFontTMP != null)
                 {
-                    SyncFontFallbackTable(RDConstants.data.latinFontTMPro, useClassic, cachedClassicFontTMP);
-                    SyncFontFallbackTable(origChineseFontTMP, useClassic, cachedClassicFontTMP);
-                    SyncFontFallbackTable(origChineseFontTMPDuplicate, useClassic, cachedClassicFontTMP);
+                    SyncFontFallbackTable(RDConstants.data.latinFontTMPro, useGlobalClassic, cachedClassicFontTMP);
+                    SyncFontFallbackTable(origChineseFontTMP, useGlobalClassic, cachedClassicFontTMP);
+                    SyncFontFallbackTable(origChineseFontTMPDuplicate, useGlobalClassic, cachedClassicFontTMP);
                 }
 
                 Font cfForSweep = useClassic ? targetUIFont : cachedClassicUIFont;
@@ -1275,21 +1850,29 @@ namespace ADOFAIPlus
                 if (texts != null)
                 {
                     for (int i = 0; i < texts.Length; i++)
-                        ApplyClassicFontToText(texts[i], useClassic, cfForSweep, true);
+                        ApplyClassicFontToText(texts[i], useClassic, cfForSweep, false);
                 }
 
                 TMP_Text[] tmps = UnityEngine.Object.FindObjectsOfType<TMP_Text>(true);
                 if (tmps != null)
                 {
                     for (int i = 0; i < tmps.Length; i++)
-                        ApplyClassicFontToTMP(tmps[i], useClassic, cftForSweep, targetBorderMat, true, null);
+                        ApplyClassicFontToTMP(tmps[i], useClassic, cftForSweep, targetBorderMat, false, null);
                 }
 
                 TextMesh[] meshes = UnityEngine.Object.FindObjectsOfType<TextMesh>(true);
                 if (meshes != null)
                 {
                     for (int i = 0; i < meshes.Length; i++)
-                        ApplyClassicFontToTextMesh(meshes[i], useClassic, cfForSweep, true);
+                        ApplyClassicFontToTextMesh(meshes[i], useClassic, cfForSweep, false);
+                }
+                if (useClassic) LegacyAppearance.Refresh(true);
+                if (!useClassic)
+                {
+                    foreach (TMP_FontAsset host in ClassicFallbackHosts)
+                        if (host != null && host.fallbackFontAssetTable != null && cachedClassicFontTMP != null)
+                            host.fallbackFontAssetTable.Remove(cachedClassicFontTMP);
+                    ClearClassicStyleRecords();
                 }
             }
             catch (Exception ex)
@@ -1318,7 +1901,7 @@ namespace ADOFAIPlus
                     }
                     else
                     {
-                        if (Loc.CurrentLanguage == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.ChineseSimplified)
+                        if (Loc.CurrentLanguage == SystemLanguage.ChineseSimplified && (RDString.language == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.Chinese))
                         {
                             ApplyClassicFontPreference();
                         }
@@ -1529,6 +2112,9 @@ namespace ADOFAIPlus
             {
                 CurrentIndicator = null;
 
+                if (!_indicatorHitHasInput)
+                    return;
+
                 if (!Main.Enabled || !Main.Settings.EnableHitIndicator)
                     return;
 
@@ -1607,7 +2193,8 @@ namespace ADOFAIPlus
                 }
                 else
                 {
-                    timeDiffSec = scrMisc.AngleToTime((double)missAngle, (double)floorBpmVal) / (double)pitchVal;
+                    timeDiffSec = Math.Sign(missAngle) *
+                        scrMisc.AngleToTime(Math.Abs((double)missAngle), (double)floorBpmVal) / (double)pitchVal;
                     rawMs = (int)Math.Round(timeDiffSec * 1000.0);
                 }
 
@@ -1661,6 +2248,7 @@ namespace ADOFAIPlus
                 }
 
                 CurrentIndicator = new IndicatorData();
+                CurrentIndicator.HitMargin = hitMargin;
                 CurrentIndicator.OutlineColor = isNormalTier
                     ? new Color(0.60f, 0.62f, 0.66f, 1f)
                     : new Color(0.15f, 0.95f, 0.35f, 1f);
@@ -1682,7 +2270,7 @@ namespace ADOFAIPlus
             public static void Postfix(scrHitTextMesh __instance)
             {
                 if (!Main.Enabled || Main.Settings == null) return;
-                if (!Main.Settings.ClassicMode || IsLevelEditor()) return;
+                if (!IsClassicFontActive()) return;
                 if (Loc.CurrentLanguage != SystemLanguage.ChineseSimplified && RDString.language != SystemLanguage.ChineseSimplified) return;
 
                 TMP_FontAsset cft = GetOrCreateClassicFontTMP();
@@ -1690,7 +2278,10 @@ namespace ADOFAIPlus
                 {
                     if (__instance.text != null)
                     {
+                        Material original = __instance.text.fontSharedMaterial;
                         __instance.text.font = cft;
+                        Material adapted = GetOrCloneClassicMaterial(original, cft);
+                        if (adapted != null) __instance.text.fontSharedMaterial = adapted;
                     }
                     if (__instance.xPerfectBorder != null)
                     {
@@ -1711,10 +2302,9 @@ namespace ADOFAIPlus
             [HarmonyPriority(Priority.Last)]
             public static void Postfix(scrHitTextMesh __instance, float fadeSpeed, string customText)
             {
-                if (!string.IsNullOrEmpty(customText))
-                    return;
-
-                if (CurrentIndicator == null || !__instance.gameObject.activeSelf)
+                if (__instance.hitMargin == HitMargin.XPerfect) return;
+                if (CurrentIndicator == null || CurrentIndicator.HitMargin != __instance.hitMargin ||
+                    !__instance.gameObject.activeSelf)
                     return;
 
                 if (!string.IsNullOrEmpty(CurrentIndicator.DisplayText) && __instance.text != null)
@@ -1727,8 +2317,7 @@ namespace ADOFAIPlus
                     Color borderCol = CurrentIndicator.OutlineColor;
                     bool colorShaderBorder = (Main.Settings == null || Main.Settings.ColorHitTextBorder);
 
-                    bool useClassic = Main.Enabled && Main.Settings != null && Main.Settings.ClassicMode && !IsLevelEditor() &&
-                        (Loc.CurrentLanguage == SystemLanguage.ChineseSimplified || RDString.language == SystemLanguage.ChineseSimplified);
+                    bool useClassic = IsClassicFontActive();
 
                     TMP_FontAsset targetFont = useClassic ? GetOrCreateClassicFontTMP() : (__instance.text != null ? __instance.text.font : null);
                     if (targetFont != null && __instance.xPerfectBorder.font != targetFont)
@@ -1860,7 +2449,8 @@ namespace ADOFAIPlus
             public static void Postfix(ref FontData __result)
             {
                 if (RDConstants.data == null) return;
-                bool active = IsClassicFontActive();
+                if (authoredFontDepth > 0 || IsLevelEditor()) { RestoreAuthoredFontData(ref __result); return; }
+                bool active = IsClassicFontActive() && !IsLevelEditor();
                 if (!active && cachedClassicUIFont == null && cachedClassicFontTMP == null) return;
 
                 CaptureOriginalChineseConstants();
@@ -1869,19 +2459,10 @@ namespace ADOFAIPlus
                 Material bm = active ? GetOrCreateClassicBorderMaterial() : cachedClassicBorderMaterial;
                 if (active)
                 {
-                    if (IsLevelEditor())
-                    {
-                        if (origChineseFont != null) __result.font = origChineseFont;
-                        else if (RDConstants.data.chineseFont != null) __result.font = RDConstants.data.chineseFont;
-                        if (origChineseFontTMP != null) __result.fontTMP = origChineseFontTMP;
-                        else if (RDConstants.data.chineseFontTMPro != null) __result.fontTMP = RDConstants.data.chineseFontTMPro;
-                    }
-                    else
-                    {
-                        if (cf != null) { __result.font = cf; __result.lineSpacing = 1.0f; }
-                        if (cft != null) { __result.fontTMP = cft; __result.lineSpacingTMP = 1.0f; }
-                        __result.fontScale = 1.0f;
-                    }
+                    if (cf != null && (origChineseFont == null || __result.font == origChineseFont || __result.font == RDConstants.data.chineseFont)) { __result.font = cf; __result.lineSpacing = 1.0f; }
+                    if (cft != null && (origChineseFontTMP == null || __result.fontTMP == origChineseFontTMP || __result.fontTMP == RDConstants.data.chineseFontTMPro)) { __result.fontTMP = cft; __result.lineSpacingTMP = 1.0f; }
+                    __result.fontScale = 1.0f;
+
                 }
                 else
                 {
@@ -1890,7 +2471,7 @@ namespace ADOFAIPlus
                     if (cft != null && __result.fontTMP == cft && origChineseFontTMP != null)
                         __result.fontTMP = origChineseFontTMP;
                 }
-                if (bm != null && active && !IsLevelEditor() && RDConstants.data.chineseFontTMProXPerfectBorderMaterial != bm)
+                if (bm != null && active && RDConstants.data.chineseFontTMProXPerfectBorderMaterial != bm)
                 {
                     RDConstants.data.chineseFontTMProXPerfectBorderMaterial = bm;
                 }
@@ -1902,6 +2483,7 @@ namespace ADOFAIPlus
         {
             public static void Prefix(ref SystemLanguage language)
             {
+                if (authoredFontDepth > 0) return;
                 if (Main.Enabled &&
                     Main.Settings != null &&
                     Main.Settings.BetterJapaneseLocalization &&
@@ -1914,14 +2496,14 @@ namespace ADOFAIPlus
 
             public static void Postfix(SystemLanguage language, ref FontData __result)
             {
+                if (authoredFontDepth > 0 || IsLevelEditor()) { RestoreAuthoredFontData(ref __result); return; }
                 if (IsClassicFontActive() &&
-                    language == SystemLanguage.ChineseSimplified &&
-                    !IsLevelEditor())
+                    language == SystemLanguage.ChineseSimplified)
                 {
                     Font cf = GetOrCreateClassicUIFont();
-                    if (cf != null) { __result.font = cf; __result.lineSpacing = 1.0f; }
+                    if (cf != null) __result.font = cf;
                     TMP_FontAsset cft = GetOrCreateClassicFontTMP();
-                    if (cft != null) { __result.fontTMP = cft; __result.lineSpacingTMP = 1.0f; }
+                    if (cft != null) __result.fontTMP = cft;
                     __result.fontScale = 1.0f;
                 }
             }
@@ -1932,6 +2514,12 @@ namespace ADOFAIPlus
         {
             public static void Postfix(ref Font __result)
             {
+                if (authoredFontDepth > 0) return;
+                if (IsLevelEditor())
+                {
+                    if (__result == cachedClassicUIFont && origChineseFont != null) __result = origChineseFont;
+                    return;
+                }
                 if (Main.Enabled &&
                     Main.Settings != null &&
                     Main.Settings.BetterJapaneseLocalization &&
@@ -1945,14 +2533,13 @@ namespace ADOFAIPlus
                     return;
                 }
 
-                if (IsClassicFontActive() &&
-                    !IsLevelEditor() &&
-                    RDConstants.data != null &&
-                    (__result == RDConstants.data.chineseFont || __result == RDConstants.data.latinFont))
+                if (IsClassicFontActive() && RDConstants.data != null &&
+                    (__result == origChineseFont || __result == RDConstants.data.chineseFont))
                 {
                     Font cf = GetOrCreateClassicUIFont();
                     if (cf != null) __result = cf;
                 }
+
             }
         }
 
@@ -1979,39 +2566,19 @@ namespace ADOFAIPlus
                     }
                 }
 
-                if (IsClassicFontActive() &&
-                    !IsLevelEditor() &&
-                    !string.IsNullOrEmpty(__result) &&
-                    RDConstants.data != null)
-                {
-                    TMP_FontAsset cft = GetOrCreateClassicFontTMP();
-                    if (cft != null)
-                    {
-                        string cftName = !string.IsNullOrEmpty(cft.name) ? cft.name : "ClassicFontSDF";
-                        string[] oldNames = new string[] {
-                            origChineseFont != null ? origChineseFont.name : null,
-                            origChineseFontTMP != null ? origChineseFontTMP.name : null,
-                            RDConstants.data.chineseFont != null ? RDConstants.data.chineseFont.name : null,
-                            RDConstants.data.chineseFontTMPro != null ? RDConstants.data.chineseFontTMPro.name : null,
-                            RDConstants.data.latinFont != null ? RDConstants.data.latinFont.name : null,
-                            RDConstants.data.latinFontTMPro != null ? RDConstants.data.latinFontTMPro.name : null
-                        };
-                        for (int i = 0; i < oldNames.Length; i++)
-                        {
-                            string oldN = oldNames[i];
-                            if (!string.IsNullOrEmpty(oldN) && !string.Equals(oldN, cftName, StringComparison.Ordinal) && __result.IndexOf(oldN) >= 0)
-                            {
-                                __result = __result.Replace("<font=\"" + oldN + "\">", "<font=\"" + cftName + "\">");
-                            }
-                        }
-                    }
-                }
             }
         }
 
         [HarmonyPatch(typeof(RDString), "SetLocalizedFont", new Type[] { typeof(Text) })]
         public static class Patch_RDString_SetLocalizedFont_Text
         {
+            public static bool Prefix(Text text)
+            {
+                if (!IsClassicFontActive()) return true;
+                if (text == null) return true;
+                if (IsClassicFontActive()) CaptureTextStyle(text);
+                return !IsAuthoredLevelText(text.gameObject) && !IsAlphaBuildWatermark(text.gameObject, text.text);
+            }
             public static void Postfix(Text text)
             {
                 if (text == null || IsEditorObject(text.gameObject)) return;
@@ -2034,16 +2601,20 @@ namespace ADOFAIPlus
                 public float PrevLineSpacing;
             }
 
-            public static void Prefix(TMP_Text text, out State __state)
+            public static bool Prefix(TMP_Text text, out State __state)
             {
                 __state = new State();
+                if (!IsClassicFontActive()) return true;
                 if (text != null)
                 {
                     __state.PrevFont = text.font;
                     __state.PrevMat = text.fontSharedMaterial;
                     __state.PrevSize = text.fontSize;
                     __state.PrevLineSpacing = text.lineSpacing;
+                    if (IsClassicFontActive()) CaptureTextStyle(text);
+                    if (IsAuthoredLevelText(text.gameObject) || IsAlphaBuildWatermark(text.gameObject, text.text)) return false;
                 }
+                return true;
             }
 
             public static void Postfix(TMP_Text text, State __state)
@@ -2079,6 +2650,13 @@ namespace ADOFAIPlus
         [HarmonyPatch(typeof(RDString), "SetLocalizedFont", new Type[] { typeof(TextMesh) })]
         public static class Patch_RDString_SetLocalizedFont_TextMesh
         {
+            public static bool Prefix(TextMesh text)
+            {
+                if (!IsClassicFontActive()) return true;
+                if (text == null) return true;
+                if (IsClassicFontActive()) CaptureTextStyle(text);
+                return !IsAuthoredLevelText(text.gameObject) && !IsAlphaBuildWatermark(text.gameObject, text.text);
+            }
             public static void Postfix(TextMesh text)
             {
                 if (text == null || IsEditorObject(text.gameObject)) return;
@@ -2086,6 +2664,67 @@ namespace ADOFAIPlus
                 {
                     Font cf = GetOrCreateClassicUIFont();
                     if (cf != null) ApplyClassicFontToTextMesh(text, true, cf, false);
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(Text), "OnEnable")]
+        public static class Patch_Text_OnEnable
+        {
+            public static void Postfix(Text __instance)
+            {
+                if (__instance == null) return;
+                if (IsClassicFontActive()) CaptureTextStyle(__instance);
+                if (IsClassicFontActive())
+                {
+                    Font cf = GetOrCreateClassicUIFont();
+                    if (cf != null) ApplyClassicFontToText(__instance, true, cf, false);
+                }
+                else if (ChangedClassicObjects.Contains(__instance.GetInstanceID()))
+                {
+                    ApplyClassicFontToText(__instance, false, cachedClassicUIFont, false);
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(TextMeshProUGUI), "OnEnable")]
+        public static class Patch_TMP_UGUI_OnEnable
+        {
+            public static void Postfix(TextMeshProUGUI __instance)
+            {
+                if (__instance == null) return;
+                if (IsClassicFontActive()) CaptureTextStyle(__instance);
+                if (IsClassicFontActive())
+                {
+                    TMP_FontAsset cft = GetOrCreateClassicFontTMP();
+                    Material bm = GetOrCreateClassicBorderMaterial();
+                    if (cft != null) ApplyClassicFontToTMP(__instance, true, cft, bm, false, null);
+                }
+                else if (ChangedClassicObjects.Contains(__instance.GetInstanceID()))
+                {
+                    ApplyClassicFontToTMP(__instance, false, cachedClassicFontTMP,
+                        RDConstants.data != null ? RDConstants.data.chineseFontTMProXPerfectBorderMaterial : null, false, null);
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(TextMeshPro), "OnEnable")]
+        public static class Patch_TMP_OnEnable
+        {
+            public static void Postfix(TextMeshPro __instance)
+            {
+                if (__instance == null) return;
+                if (IsClassicFontActive()) CaptureTextStyle(__instance);
+                if (IsClassicFontActive())
+                {
+                    TMP_FontAsset cft = GetOrCreateClassicFontTMP();
+                    Material bm = GetOrCreateClassicBorderMaterial();
+                    if (cft != null) ApplyClassicFontToTMP(__instance, true, cft, bm, false, null);
+                }
+                else if (ChangedClassicObjects.Contains(__instance.GetInstanceID()))
+                {
+                    ApplyClassicFontToTMP(__instance, false, cachedClassicFontTMP,
+                        RDConstants.data != null ? RDConstants.data.chineseFontTMProXPerfectBorderMaterial : null, false, null);
                 }
             }
         }
@@ -2179,9 +2818,9 @@ namespace ADOFAIPlus
             public static void Postfix(scnCLS __instance)
             {
                 if (__instance == null) return;
-                if (IsClassicFontActive() && !IsLevelEditor())
+                if (IsClassicFontActive())
                 {
-                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), true);
+                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), false);
                 }
             }
         }
@@ -2192,9 +2831,9 @@ namespace ADOFAIPlus
             public static void Postfix(scnCLS __instance)
             {
                 if (__instance == null) return;
-                if (IsClassicFontActive() && !IsLevelEditor())
+                if (IsClassicFontActive())
                 {
-                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), true);
+                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), false);
                 }
             }
         }
@@ -2205,9 +2844,9 @@ namespace ADOFAIPlus
             public static void Postfix(PauseMenu __instance)
             {
                 if (__instance == null) return;
-                if (IsClassicFontActive() && !IsLevelEditor())
+                if (IsClassicFontActive())
                 {
-                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), true);
+                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), false);
                 }
             }
         }
@@ -2218,9 +2857,9 @@ namespace ADOFAIPlus
             public static void Postfix(PauseMenu __instance)
             {
                 if (__instance == null) return;
-                if (IsClassicFontActive() && !IsLevelEditor())
+                if (IsClassicFontActive())
                 {
-                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), true);
+                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), false);
                 }
             }
         }
@@ -2231,9 +2870,9 @@ namespace ADOFAIPlus
             public static void Postfix(SettingsMenu __instance)
             {
                 if (__instance == null) return;
-                if (IsClassicFontActive() && !IsLevelEditor())
+                if (IsClassicFontActive())
                 {
-                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), true);
+                    ApplyClassicFontToHierarchy(__instance.gameObject, true, GetOrCreateClassicUIFont(), GetOrCreateClassicFontTMP(), GetOrCreateClassicBorderMaterial(), false);
                 }
             }
         }
@@ -2245,7 +2884,7 @@ namespace ADOFAIPlus
             public static void Postfix(scrHitTextMesh __instance)
             {
                 if (__instance == null || IsEditorObject(__instance.gameObject)) return;
-                if (IsClassicFontActive() && !IsLevelEditor())
+                if (IsClassicFontActive())
                 {
                     TMP_FontAsset cft = GetOrCreateClassicFontTMP();
                     Material bm = GetOrCreateClassicBorderMaterial();
